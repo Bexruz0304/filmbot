@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -15,17 +16,37 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiohttp import web
 from deep_translator import GoogleTranslator
 from dotenv import load_dotenv
 
 load_dotenv()
-BOT_TOKEN ="8541680939:AAEhs7PWiS_PjzjxevDZVhzGnj4bpW_Jkk8"
-TMDB_KEY ="169f70d45d9ada25f5a3f2904c47a42d".strip()
+
+
+def require_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise SystemExit(f"Переменная окружения {name} не задана")
+    return value
+
+
+BOT_TOKEN = require_env("BOT_TOKEN")
+TMDB_KEY = require_env("TMDB_KEY")
 
 TMDB = "https://api.themoviedb.org/3"
 IMG = "https://image.tmdb.org/t/p/w500"
 DEFAULT_LANG = "uz"
-USERS_FILE = Path(__file__).with_name("users.json")
+
+
+DATA_DIR = Path(os.getenv("DATA_DIR") or Path(__file__).parent)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+USERS_FILE = DATA_DIR / "users.json"
+
+
+BASE_URL = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+WEBHOOK_PATH = "/webhook"
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
+PORT = int(os.getenv("PORT", "10000"))
 
 TMDB_ORDER = {
     "uz": ("en-US", "ru-RU"),
@@ -169,14 +190,14 @@ async def tmdb(path: str, **params) -> dict:
 async def get_movie(movie_id: int, lang: str) -> dict:
     data = {}
     src = TMDB_ORDER[lang][0]
-    for tl in TMDB_ORDER[lang]:
+    for tl_ in TMDB_ORDER[lang]:
         data = await tmdb(
             f"/movie/{movie_id}",
-            language=tl,
+            language=tl_,
             append_to_response="videos,credits",
             include_video_language="en,ru,null",
         )
-        src = tl
+        src = tl_
         if data.get("overview"):
             break
     if data.get("overview") and src[:2] != lang:
@@ -372,6 +393,44 @@ async def similar_cb(call: CallbackQuery):
     await call.message.answer(T[lang]["similar"], reply_markup=list_kb(results))
 
 
+async def health(_request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+async def run_polling(bot: Bot):
+
+    await bot.delete_webhook(drop_pending_updates=False)
+    logging.info("Запуск в режиме polling")
+    await dp.start_polling(bot)
+
+
+async def run_webhook(bot: Bot):
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+    async def on_startup(bot: Bot):
+        await bot.set_webhook(
+            f"{BASE_URL}{WEBHOOK_PATH}",
+            secret_token=WEBHOOK_SECRET,
+            drop_pending_updates=False,
+        )
+
+    dp.startup.register(on_startup)
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    SimpleRequestHandler(dp, bot, secret_token=WEBHOOK_SECRET).register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    logging.info("Запуск в режиме webhook: %s%s (порт %s)", BASE_URL, WEBHOOK_PATH, PORT)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
 async def main():
     global session
     logging.basicConfig(level=logging.INFO)
@@ -383,9 +442,13 @@ async def main():
     session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx))
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     try:
-        await dp.start_polling(bot)
+        if BASE_URL:
+            await run_webhook(bot)
+        else:
+            await run_polling(bot)
     finally:
         await session.close()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
