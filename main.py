@@ -1,52 +1,30 @@
-import asyncio
-import hashlib
 import json
 import logging
 import os
 import random
-import ssl
+import threading
+import time
 from html import escape
 from pathlib import Path
 
-import aiohttp
-import certifi
-from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message
-from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiohttp import web
+import requests
+import telebot
 from deep_translator import GoogleTranslator
-from dotenv import load_dotenv
+from flask import Flask
+from telebot import types
 
-load_dotenv()
-
-
-def require_env(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise SystemExit(f"Переменная окружения {name} не задана")
-    return value
-
-
-BOT_TOKEN = require_env("BOT_TOKEN")
-TMDB_KEY = require_env("TMDB_KEY")
+TOKEN = os.environ.get("8541680939:AAEhs7PWiS_PjzjxevDZVhzGnj4bpW_Jkk8", "8541680939:AAEhs7PWiS_PjzjxevDZVhzGnj4bpW_Jkk8").strip()
+TMDB_KEY = os.environ.get("169f70d45d9ada25f5a3f2904c47a42d", "169f70d45d9ada25f5a3f2904c47a42d").strip()
+if not TOKEN or not TMDB_KEY:
+    raise SystemExit("BOT_TOKEN va TMDB_KEY o'zgaruvchilari o'rnatilmagan")
 
 TMDB = "https://api.themoviedb.org/3"
 IMG = "https://image.tmdb.org/t/p/w500"
 DEFAULT_LANG = "uz"
 
-
-DATA_DIR = Path(os.getenv("DATA_DIR") or Path(__file__).parent)
+DATA_DIR = Path(os.environ.get("DATA_DIR") or Path(__file__).parent)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 USERS_FILE = DATA_DIR / "users.json"
-
-
-BASE_URL = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
-WEBHOOK_PATH = "/webhook"
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
-PORT = int(os.getenv("PORT", "10000"))
 
 TMDB_ORDER = {
     "uz": ("en-US", "ru-RU"),
@@ -125,10 +103,11 @@ T = {
     },
 }
 
-dp = Dispatcher()
-session: aiohttp.ClientSession | None = None
-_tr_cache: dict[tuple[str, str], str] = {}
-_users: dict[str, str] = {}
+bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
+http = requests.Session()
+_tr_cache = {}
+_users = {}
+_users_lock = threading.Lock()
 
 
 def load_users():
@@ -143,80 +122,87 @@ def save_users():
     try:
         USERS_FILE.write_text(json.dumps(_users), encoding="utf-8")
     except Exception:
-        logging.exception("could not save users.json")
+        logging.exception("users.json saqlanmadi")
 
 
-def get_lang(user_id: int) -> str:
+def get_lang(user_id):
     lang = _users.get(str(user_id), DEFAULT_LANG)
     return lang if lang in T else DEFAULT_LANG
 
 
-def _translate_sync(text: str, lang: str) -> str:
-    return GoogleTranslator(source="auto", target=lang).translate(text[:4500])
-
-
-async def translate(text: str, lang: str) -> str:
+def translate(text, lang):
     if not text:
         return text
     key = (lang, text)
     if key in _tr_cache:
         return _tr_cache[key]
     try:
-        out = await asyncio.to_thread(_translate_sync, text, lang)
+        out = GoogleTranslator(source="auto", target=lang).translate(text[:4500])
     except Exception:
-        logging.exception("translate failed")
+        logging.exception("tarjima xatosi")
         return text
     _tr_cache[key] = out or text
     return _tr_cache[key]
 
 
-async def tmdb(path: str, **params) -> dict:
+def tmdb(path, **params):
     headers = {}
     if TMDB_KEY.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {TMDB_KEY}"
     else:
         params["api_key"] = TMDB_KEY
     try:
-        async with session.get(f"{TMDB}{path}", params=params, headers=headers) as r:
-            if r.status != 200:
-                logging.error("TMDB %s -> HTTP %s: %s", path, r.status, (await r.text())[:300])
-                return {}
-            return await r.json()
+        r = http.get(f"{TMDB}{path}", params=params, headers=headers, timeout=15)
+        if r.status_code != 200:
+            logging.error("TMDB %s -> HTTP %s: %s", path, r.status_code, r.text[:300])
+            return {}
+        return r.json()
     except Exception:
-        logging.exception("TMDB request failed")
+        logging.exception("TMDB so'rovi xatosi")
         return {}
 
 
-async def get_movie(movie_id: int, lang: str) -> dict:
+def tl(lang):
+    return TMDB_ORDER[lang][0]
+
+
+def get_movie(movie_id, lang):
     data = {}
     src = TMDB_ORDER[lang][0]
-    for tl_ in TMDB_ORDER[lang]:
-        data = await tmdb(
+    for code in TMDB_ORDER[lang]:
+        data = tmdb(
             f"/movie/{movie_id}",
-            language=tl_,
+            language=code,
             append_to_response="videos,credits",
             include_video_language="en,ru,null",
         )
-        src = tl_
+        src = code
         if data.get("overview"):
             break
     if data.get("overview") and src[:2] != lang:
-        data["overview"] = await translate(data["overview"], lang)
+        data["overview"] = translate(data["overview"], lang)
     return data
 
 
-def list_kb(movies: list[dict]):
-    kb = InlineKeyboardBuilder()
+def list_kb(movies):
+    kb = types.InlineKeyboardMarkup()
     for m in movies[:10]:
         year = (m.get("release_date") or "")[:4]
         title = m.get("title") or m.get("original_title") or "?"
-        kb.button(text=f"🎬 {title} ({year})" if year else f"🎬 {title}",
-                  callback_data=f"m:{m['id']}")
-    kb.adjust(1)
-    return kb.as_markup()
+        text = f"🎬 {title} ({year})" if year else f"🎬 {title}"
+        kb.add(types.InlineKeyboardButton(text, callback_data=f"m:{m['id']}"))
+    return kb
 
 
-def format_movie(m: dict, lang: str) -> str:
+def lang_kb():
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🇺🇿 O'zbekcha", callback_data="l:uz"))
+    kb.add(types.InlineKeyboardButton("🇷🇺 Русский", callback_data="l:ru"))
+    kb.add(types.InlineKeyboardButton("🇬🇧 English", callback_data="l:en"))
+    return kb
+
+
+def format_movie(m, lang):
     t = T[lang]
     title = escape(m.get("title") or "?")
     orig = m.get("original_title")
@@ -251,205 +237,156 @@ def format_movie(m: dict, lang: str) -> str:
     return "\n".join(lines)
 
 
-def trailer_url(m: dict) -> str | None:
+def trailer_url(m):
     for v in m.get("videos", {}).get("results", []):
         if v.get("site") == "YouTube" and v.get("type") == "Trailer":
             return f"https://www.youtube.com/watch?v={v['key']}"
     return None
 
 
-async def send_movie(message: Message, movie_id: int, lang: str):
+def send_movie(chat_id, movie_id, lang):
     t = T[lang]
-    m = await get_movie(movie_id, lang)
+    m = get_movie(movie_id, lang)
     if not m:
-        await message.answer(t["not_found"])
+        bot.send_message(chat_id, t["not_found"])
         return
-    kb = InlineKeyboardBuilder()
+    kb = types.InlineKeyboardMarkup()
     url = trailer_url(m)
     if url:
-        kb.button(text=t["trailer"], url=url)
-    kb.button(text=t["similar_btn"], callback_data=f"s:{movie_id}")
-    kb.adjust(1)
+        kb.add(types.InlineKeyboardButton(t["trailer"], url=url))
+    kb.add(types.InlineKeyboardButton(t["similar_btn"], callback_data=f"s:{movie_id}"))
 
     text = format_movie(m, lang)
     if m.get("poster_path"):
-        await message.answer_photo(IMG + m["poster_path"], caption=text,
-                                   reply_markup=kb.as_markup())
-    else:
-        await message.answer(text, reply_markup=kb.as_markup())
+        try:
+            bot.send_photo(chat_id, IMG + m["poster_path"], caption=text, reply_markup=kb)
+            return
+        except Exception:
+            logging.exception("poster yuborilmadi")
+    bot.send_message(chat_id, text, reply_markup=kb)
 
 
-def lang_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="🇺🇿 O'zbekcha", callback_data="l:uz")
-    kb.button(text="🇷🇺 Русский", callback_data="l:ru")
-    kb.button(text="🇬🇧 English", callback_data="l:en")
-    kb.adjust(1)
-    return kb.as_markup()
-
-
-def tl(lang: str) -> str:
-    return TMDB_ORDER[lang][0]
-
-
-@dp.message(CommandStart())
-async def start(message: Message):
+@bot.message_handler(commands=["start"])
+def start(message):
     uid = str(message.from_user.id)
     if uid not in _users:
-        await message.answer("Tilni tanlang / Выберите язык / Choose a language:",
-                             reply_markup=lang_kb())
-        return
-    await message.answer(T[get_lang(message.from_user.id)]["welcome"])
-
-
-@dp.message(Command("til", "lang", "language"))
-async def choose_lang(message: Message):
-    await message.answer(T[get_lang(message.from_user.id)]["choose_lang"],
+        bot.send_message(message.chat.id, "Tilni tanlang / Выберите язык / Choose a language:",
                          reply_markup=lang_kb())
-
-
-@dp.callback_query(F.data.startswith("l:"))
-async def set_lang(call: CallbackQuery):
-    lang = call.data[2:]
-    if lang not in T:
-        await call.answer()
         return
-    _users[str(call.from_user.id)] = lang
-    save_users()
-    await call.answer()
-    await call.message.edit_text(T[lang]["lang_set"])
-    await call.message.answer(T[lang]["welcome"])
+    bot.send_message(message.chat.id, T[get_lang(message.from_user.id)]["welcome"])
 
 
-@dp.message(Command("help"))
-async def help_cmd(message: Message):
-    await message.answer(T[get_lang(message.from_user.id)]["help"])
+@bot.message_handler(commands=["til", "lang", "language"])
+def choose_lang(message):
+    bot.send_message(message.chat.id, T[get_lang(message.from_user.id)]["choose_lang"],
+                     reply_markup=lang_kb())
 
 
-@dp.message(Command("top"))
-async def top(message: Message):
+@bot.message_handler(commands=["help"])
+def help_cmd(message):
+    bot.send_message(message.chat.id, T[get_lang(message.from_user.id)]["help"])
+
+
+@bot.message_handler(commands=["top"])
+def top(message):
     lang = get_lang(message.from_user.id)
-    data = await tmdb("/movie/top_rated", language=tl(lang), page=1)
-    results = data.get("results", [])
+    results = tmdb("/movie/top_rated", language=tl(lang), page=1).get("results", [])
     if not results:
-        await message.answer(T[lang]["error"])
+        bot.send_message(message.chat.id, T[lang]["error"])
         return
-    await message.answer(T[lang]["top"], reply_markup=list_kb(results))
+    bot.send_message(message.chat.id, T[lang]["top"], reply_markup=list_kb(results))
 
 
-@dp.message(Command("popular"))
-async def popular(message: Message):
+@bot.message_handler(commands=["popular"])
+def popular(message):
     lang = get_lang(message.from_user.id)
-    data = await tmdb("/movie/popular", language=tl(lang), page=1)
-    results = data.get("results", [])
+    results = tmdb("/movie/popular", language=tl(lang), page=1).get("results", [])
     if not results:
-        await message.answer(T[lang]["error"])
+        bot.send_message(message.chat.id, T[lang]["error"])
         return
-    await message.answer(T[lang]["popular"], reply_markup=list_kb(results))
+    bot.send_message(message.chat.id, T[lang]["popular"], reply_markup=list_kb(results))
 
 
-@dp.message(Command("random"))
-async def random_movie(message: Message):
+@bot.message_handler(commands=["random"])
+def random_movie(message):
     lang = get_lang(message.from_user.id)
-    data = await tmdb("/movie/top_rated", language=tl(lang), page=random.randint(1, 20))
-    results = data.get("results", [])
+    results = tmdb("/movie/top_rated", language=tl(lang), page=random.randint(1, 20)).get("results", [])
     if not results:
-        await message.answer(T[lang]["error"])
+        bot.send_message(message.chat.id, T[lang]["error"])
         return
-    await send_movie(message, random.choice(results)["id"], lang)
+    send_movie(message.chat.id, random.choice(results)["id"], lang)
 
 
-@dp.message(F.text & ~F.text.startswith("/"))
-async def search(message: Message):
+@bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"), content_types=["text"])
+def search(message):
     lang = get_lang(message.from_user.id)
     q = message.text.strip()
-    data = {}
+    results = []
     for code in TMDB_ORDER[lang]:
-        data = await tmdb("/search/movie", query=q, language=code, include_adult="false")
-        if data.get("results"):
+        results = tmdb("/search/movie", query=q, language=code, include_adult="false").get("results", [])
+        if results:
             break
-    results = data.get("results", [])
     if not results:
-        await message.answer(T[lang]["nothing"])
+        bot.send_message(message.chat.id, T[lang]["nothing"])
         return
-    await message.answer(T[lang]["results"].format(q=escape(q)), reply_markup=list_kb(results))
+    bot.send_message(message.chat.id, T[lang]["results"].format(q=escape(q)),
+                     reply_markup=list_kb(results))
 
 
-@dp.callback_query(F.data.startswith("m:"))
-async def movie_cb(call: CallbackQuery):
-    await call.answer()
-    await send_movie(call.message, int(call.data[2:]), get_lang(call.from_user.id))
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("l:"))
+def set_lang(call):
+    lang = call.data[2:]
+    if lang not in T:
+        bot.answer_callback_query(call.id)
+        return
+    with _users_lock:
+        _users[str(call.from_user.id)] = lang
+        save_users()
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_text(T[lang]["lang_set"], call.message.chat.id, call.message.message_id)
+    except Exception:
+        logging.exception("xabar tahrirlanmadi")
+    bot.send_message(call.message.chat.id, T[lang]["welcome"])
 
 
-@dp.callback_query(F.data.startswith("s:"))
-async def similar_cb(call: CallbackQuery):
-    await call.answer()
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("m:"))
+def movie_cb(call):
+    bot.answer_callback_query(call.id)
+    send_movie(call.message.chat.id, int(call.data[2:]), get_lang(call.from_user.id))
+
+
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("s:"))
+def similar_cb(call):
+    bot.answer_callback_query(call.id)
     lang = get_lang(call.from_user.id)
-    data = await tmdb(f"/movie/{call.data[2:]}/similar", language=tl(lang))
-    results = data.get("results", [])
+    results = tmdb(f"/movie/{call.data[2:]}/similar", language=tl(lang)).get("results", [])
     if not results:
-        await call.message.answer(T[lang]["similar_none"])
+        bot.send_message(call.message.chat.id, T[lang]["similar_none"])
         return
-    await call.message.answer(T[lang]["similar"], reply_markup=list_kb(results))
+    bot.send_message(call.message.chat.id, T[lang]["similar"], reply_markup=list_kb(results))
 
 
-async def health(_request: web.Request) -> web.Response:
-    return web.Response(text="ok")
+app = Flask(__name__)
 
 
-async def run_polling(bot: Bot):
-
-    await bot.delete_webhook(drop_pending_updates=False)
-    logging.info("Запуск в режиме polling")
-    await dp.start_polling(bot)
+@app.route("/")
+def health():
+    return "Bot ishlayapti", 200
 
 
-async def run_webhook(bot: Bot):
-    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
-
-    async def on_startup(bot: Bot):
-        await bot.set_webhook(
-            f"{BASE_URL}{WEBHOOK_PATH}",
-            secret_token=WEBHOOK_SECRET,
-            drop_pending_updates=False,
-        )
-
-    dp.startup.register(on_startup)
-
-    app = web.Application()
-    app.router.add_get("/", health)
-    SimpleRequestHandler(dp, bot, secret_token=WEBHOOK_SECRET).register(app, path=WEBHOOK_PATH)
-    setup_application(app, dp, bot=bot)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    logging.info("Запуск в режиме webhook: %s%s (порт %s)", BASE_URL, WEBHOOK_PATH, PORT)
-    try:
-        await asyncio.Event().wait()
-    finally:
-        await runner.cleanup()
+def run_bot():
+    bot.remove_webhook()
+    while True:
+        try:
+            bot.infinity_polling(timeout=30, long_polling_timeout=30)
+        except Exception as e:
+            print("Polling xatosi:", e, flush=True)
+            time.sleep(5)
 
 
-async def main():
-    global session
-    logging.basicConfig(level=logging.INFO)
-    load_users()
-    if os.getenv("INSECURE_SSL") == "1":
-        ssl_ctx = False
-    else:
-        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-    session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx))
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    try:
-        if BASE_URL:
-            await run_webhook(bot)
-        else:
-            await run_polling(bot)
-    finally:
-        await session.close()
-        await bot.session.close()
-
+load_users()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    threading.Thread(target=run_bot, daemon=True).start()
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))

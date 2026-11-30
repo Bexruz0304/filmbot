@@ -1,3 +1,4 @@
-8541680939:AAEhs7PWiS_PjzjxevDZVhzGnj4bpW_Jkk8
-
-169f70d45d9ada25f5a3f2904c47a42d
+pyTelegramBotAPI
+flask
+requests
+deep-translator
