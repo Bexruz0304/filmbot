@@ -2,3 +2,4 @@ pyTelegramBotAPI
 flask
 requests
 deep-translator
+waitress
