@@ -13,7 +13,7 @@ from deep_translator import GoogleTranslator
 from flask import Flask
 from telebot import types
 
-TOKEN = os.environ.get("8541680939:AAEhs7PWiS_PjzjxevDZVhzGnj4bpW_Jkk8", "8541680939:AAEhs7PWiS_PjzjxevDZVhzGnj4bpW_Jkk8").strip()
+TOKEN = os.environ.get("8541680939:AAEFThv395jeLJUn9DhQSLui4WCqF-TD-94", "8541680939:AAEFThv395jeLJUn9DhQSLui4WCqF-TD-94").strip()
 TMDB_KEY = os.environ.get("169f70d45d9ada25f5a3f2904c47a42d", "169f70d45d9ada25f5a3f2904c47a42d").strip()
 if not TOKEN or not TMDB_KEY:
     raise SystemExit("BOT_TOKEN va TMDB_KEY o'zgaruvchilari o'rnatilmagan")
